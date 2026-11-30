@@ -439,7 +439,11 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         public IEnumerable<DoubleWordRegister> BuildPrivateInterruptTargetsRegisters(InterruptId startId, InterruptId endId, string name)
         {
             return BuildInterruptValueRegisters(startId, endId, name, 4,
-                valueProviderCallback: _ => GetAskingCPUEntry().TargetFieldFlag
+                valueProviderCallback: _ =>
+                {
+                    var cpu = GetAskingCPUEntry();
+                    return IsAffinityRoutingEnabled(cpu) ? 0UL : cpu.TargetFieldFlag;
+                }
             );
         }
 
