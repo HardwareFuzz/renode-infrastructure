@@ -302,7 +302,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
             case Function.PSCIVersion:
                 GetPSCIVersion();
-                break;
+                return;
             case Function.CPUOn:
                 UnhaltCpu((uint)x1, x2);
                 break;
@@ -324,7 +324,7 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         private void GetPSCIVersion()
         {
-            SetRegister((int)ARMv8ARegisters.X1, PSCIVersion);
+            SetRegister((int)ARMv8ARegisters.X0, PSCIVersion);
         }
 
         private void UnhaltCpu(uint cpuId, ulong entryPoint)
