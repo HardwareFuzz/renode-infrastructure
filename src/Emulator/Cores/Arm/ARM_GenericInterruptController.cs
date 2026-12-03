@@ -497,31 +497,89 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         {
             return BuildInterruptFlagRegisters(startId, endId, name,
                 writeCallback: (irq, val) => irq.State.Active |= val,
-                valueProviderCallback: irq => irq.State.Active
+                valueProviderCallback: irq => irqsDecoder.IsSoftwareGenerated(irq.Identifier)
+                    ? irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier).Any(x => x.State.Active)
+                    : irq.State.Active
             );
         }
 
         public IEnumerable<DoubleWordRegister> BuildInterruptClearActiveRegisters(InterruptId startId, InterruptId endId, string name)
         {
             return BuildInterruptFlagRegisters(startId, endId, name,
-                writeCallback: (irq, val) => irq.State.Active &= !val,
-                valueProviderCallback: irq => irq.State.Active
+                writeCallback: (irq, val) =>
+                {
+                    if(!val)
+                    {
+                        return;
+                    }
+                    if(irqsDecoder.IsSoftwareGenerated(irq.Identifier))
+                    {
+                        foreach(var sgi in irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier))
+                        {
+                            sgi.State.Active = false;
+                        }
+                    }
+                    else
+                    {
+                        irq.State.Active = false;
+                    }
+                },
+                valueProviderCallback: irq => irqsDecoder.IsSoftwareGenerated(irq.Identifier)
+                    ? irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier).Any(x => x.State.Active)
+                    : irq.State.Active
             );
         }
 
-        public IEnumerable<DoubleWordRegister> BuildInterruptSetPendingRegisters(InterruptId startId, InterruptId endId, string name)
+        public IEnumerable<DoubleWordRegister> BuildInterruptSetPendingRegisters(InterruptId startId, InterruptId endId, string name, Func<CPUEntry> cpuEntryProvider = null)
         {
             return BuildInterruptFlagRegisters(startId, endId, name,
-                writeCallback: (irq, val) => irq.State.Pending |= val,
-                valueProviderCallback: irq => irq.State.Pending
+                writeCallback: (irq, val) =>
+                {
+                    // Per GICv2 spec (IHI 0048B 4.3.7), GICD_ISPENDR0 writes to SGI bits [15:0] are ignored (WI);
+                    // GICR_ISPENDR0 (cpuEntryProvider != null) sets SGI pending state under affinity routing.
+                    if(cpuEntryProvider == null && irqsDecoder.IsSoftwareGenerated(irq.Identifier))
+                    {
+                        return;
+                    }
+                    irq.State.Pending |= val;
+                },
+                valueProviderCallback: irq => irqsDecoder.IsSoftwareGenerated(irq.Identifier)
+                    ? irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier).Any(x => x.State.Pending)
+                    : irq.State.Pending,
+                cpuEntryProvider: cpuEntryProvider
             );
         }
 
         public IEnumerable<DoubleWordRegister> BuildInterruptClearPendingRegisters(InterruptId startId, InterruptId endId, string name, Func<CPUEntry> cpuEntryProvider = null)
         {
             return BuildInterruptFlagRegisters(startId, endId, name,
-                writeCallback: (irq, val) => irq.State.Pending &= !val,
-                valueProviderCallback: irq => irq.State.Pending,
+                writeCallback: (irq, val) =>
+                {
+                    if(!val)
+                    {
+                        return;
+                    }
+                    // Per GICv2 spec (IHI 0048B 4.3.8), GICD_ICPENDR0 writes to SGI bits [15:0] are ignored (WI);
+                    // GICR_ICPENDR0 (cpuEntryProvider != null) clears all SGI pending instances under affinity routing.
+                    if(irqsDecoder.IsSoftwareGenerated(irq.Identifier))
+                    {
+                        if(cpuEntryProvider == null)
+                        {
+                            return;
+                        }
+                        foreach(var sgi in irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier))
+                        {
+                            sgi.State.Pending = false;
+                        }
+                    }
+                    else
+                    {
+                        irq.State.Pending = false;
+                    }
+                },
+                valueProviderCallback: irq => irqsDecoder.IsSoftwareGenerated(irq.Identifier)
+                    ? irq.Owner.GetAllSoftwareGeneratedInterrupts(irq.Identifier).Any(x => x.State.Pending)
+                    : irq.State.Pending,
                 cpuEntryProvider: cpuEntryProvider
             );
         }
@@ -2662,6 +2720,15 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
             public IEnumerable<InterruptConfig> AllPrivateAndSoftwareGeneratedInterruptsConfigs => PrivatePeripheralInterrupts.Values.Select(irq => irq.Config)
                 .Concat(SoftwareGeneratedInterruptsConfig.Values);
+
+            public IEnumerable<SoftwareGeneratedInterrupt> GetAllSoftwareGeneratedInterrupts(InterruptId irqId)
+            {
+                yield return SoftwareGeneratedInterruptsUnknownRequester[irqId];
+                foreach(var requesterSgis in SoftwareGeneratedInterruptsLegacyRequester.Values)
+                {
+                    yield return requesterSgis[irqId];
+                }
+            }
 
             public IEnumerable<Interrupt> AllPrivateAndSoftwareGeneratedInterrupts => PrivatePeripheralInterrupts.Values
                 .Concat(SoftwareGeneratedInterruptsUnknownRequester.Values)
