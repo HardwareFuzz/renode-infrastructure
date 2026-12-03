@@ -934,10 +934,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         }
 
         private IEnumerable<Interrupt> GetSharedInterruptsTargetingCPU(CPUEntry cpu) =>
-            FilterSharedInterruptsTargetingCPU(sharedInterrupts.Values, cpu);
+            FilterSharedInterruptsTargetingCPU(sharedInterrupts.Values, cpu, selectOneOfN: false);
 
         private IEnumerable<Interrupt> GetPendingSharedInterruptsTargetingCPU(CPUEntry cpu) =>
-            FilterSharedInterruptsTargetingCPU(pendingInterrupts.OfType<SharedInterrupt>(), cpu);
+            FilterSharedInterruptsTargetingCPU(pendingInterrupts.OfType<SharedInterrupt>(), cpu, selectOneOfN: true);
 
         private Func<Interrupt, bool> GetInterruptEnabledFilter(CPUEntry cpu)
         {
@@ -945,7 +945,41 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return irq => irq.Config.Enabled && enabledGroups.Contains(irq.Config.GroupType);
         }
 
-        private IEnumerable<Interrupt> FilterSharedInterruptsTargetingCPU(IEnumerable<SharedInterrupt> interrupts, CPUEntry cpu)
+        private bool IsSharedInterruptEligibleForCPU(SharedInterrupt irq, CPUEntry cpu, bool requirePendingPriority)
+        {
+            if(!cpu.IsParticipatingInRouting || !IsAffinityRoutingEnabled(cpu))
+            {
+                return false;
+            }
+            if(!irq.Config.Enabled || !groups[irq.Config.GroupType].Enabled || !cpu.Groups.Physical[irq.Config.GroupType].Enabled)
+            {
+                return false;
+            }
+            if(requirePendingPriority && !PassesInterruptPriorityFilter(irq, cpu.PhysicalPriorityMask, cpu.RunningInterrupts.PhysicalPriority))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private CPUEntry SelectOneOfNTargetCPU(SharedInterrupt irq, bool requirePendingPriority)
+        {
+            CPUEntry bestCpu = null;
+            foreach(var candidate in cpuEntries.Values)
+            {
+                if(!IsSharedInterruptEligibleForCPU(irq, candidate, requirePendingPriority))
+                {
+                    continue;
+                }
+                if(bestCpu == null || candidate.Affinity.AllLevels < bestCpu.Affinity.AllLevels)
+                {
+                    bestCpu = candidate;
+                }
+            }
+            return bestCpu;
+        }
+
+        private IEnumerable<Interrupt> FilterSharedInterruptsTargetingCPU(IEnumerable<SharedInterrupt> interrupts, CPUEntry cpu, bool selectOneOfN)
         {
             if(cpuEntries.Count == 1)
             {
@@ -960,8 +994,17 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             }
 
             return interrupts.Where(irq =>
-                irq.IsAffinityRoutingTargetingCPU(cpu) && (!ForceLowestIdCpuAsInterruptTarget || irq.IsLowestAffinityRoutingTargettedCPU(cpu, this))
-            );
+            {
+                if(!irq.IsAffinityRoutingTargetingCPU(cpu))
+                {
+                    return false;
+                }
+                if(irq.RoutingMode == InterruptRoutingMode.AnyTarget && (selectOneOfN || ForceLowestIdCpuAsInterruptTarget))
+                {
+                    return cpu == SelectOneOfNTargetCPU(irq, selectOneOfN);
+                }
+                return true;
+            });
         }
 
         private IEnumerable<Interrupt> GetAllEnabledInterrupts(CPUEntry cpu)
@@ -976,9 +1019,14 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return cpu.AllPrivateAndSoftwareGeneratedInterrupts.Concat(sharedInterrupts.Values);
         }
 
+        private static bool PassesInterruptPriorityFilter(Interrupt irq, InterruptPriority priorityMask, InterruptPriority runningPriority)
+        {
+            return irq.State.Pending && !irq.State.Active && irq.Config.Priority < priorityMask && irq.Config.Priority < runningPriority;
+        }
+
         private Func<Interrupt, bool> InterruptPriorityFilter(InterruptPriority priorityMask, InterruptPriority runningPriority)
         {
-            return irq => irq.State.Pending && !irq.State.Active && irq.Config.Priority < priorityMask && irq.Config.Priority < runningPriority;
+            return irq => PassesInterruptPriorityFilter(irq, priorityMask, runningPriority);
         }
 
         private IEnumerable<Interrupt> GetAllPendingCandidateInterrupts(CPUEntry cpu)
@@ -2073,11 +2121,6 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return true;
         }
 
-        private void ClearForcedTargettingCache()
-        {
-            forcedTargettedCpuForAffinityRouting = null;
-        }
-
         private void AddAutomaticGPIOConnections(IARMSingleSecurityStateCPU cpu)
         {
             var inputCount = cpu.GetPeripheralInputCount();
@@ -2106,25 +2149,12 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             };
         }
 
-        private CPUEntry ForcedTargettingCpuForAffinityRouting
-        {
-            get
-            {
-                if(forcedTargettedCpuForAffinityRouting == null)
-                {
-                    forcedTargettedCpuForAffinityRouting = cpuEntries.Values.Where(cpu => cpu.IsParticipatingInRouting).MinBy(cpu => cpu.Affinity.AllLevels);
-                }
-                return forcedTargettedCpuForAffinityRouting;
-            }
-        }
-
         private bool ackControl;
         private bool enableFIQ;
         private bool disabledSecurity;
         private bool affinityRoutingEnabledSecure;
         private bool affinityRoutingEnabledNonSecure;
         private uint legacyCpusAttachedMask;
-        private CPUEntry forcedTargettedCpuForAffinityRouting;
 
         private readonly IBusController busController;
         private readonly Object locker = new Object();
@@ -2644,19 +2674,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
             public bool IsParticipatingInRouting => !IsSleeping;
 
-            public bool IsSleeping
-            {
-                get => isSleeping;
-                set
-                {
-                    var changed = isSleeping != value;
-                    if(changed)
-                    {
-                        isSleeping = value;
-                        gic.ClearForcedTargettingCache();
-                    }
-                }
-            }
+            public bool IsSleeping { get; set; } = true;
 
             public GroupCollection Groups { get; }
 
@@ -2970,7 +2988,6 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 return registerMap;
             }
 
-            private bool isSleeping = true;
             private readonly IARMSingleSecurityStateCPU cpu;
             private readonly IReadOnlyDictionary<InterruptSignalType, IGPIO> interruptSignals;
             private readonly QuadWordRegisterCollection redistributorQuadWordRegisters;
@@ -3434,7 +3451,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
             public bool IsLowestAffinityRoutingTargettedCPU(CPUEntry cpu, ARM_GenericInterruptController gic)
             {
-                return cpu.IsParticipatingInRouting && (RoutingMode == InterruptRoutingMode.SpecifiedTarget ? TargetAffinity.AllLevels == cpu.Affinity.AllLevels : cpu == gic.ForcedTargettingCpuForAffinityRouting);
+                return cpu.IsParticipatingInRouting && (RoutingMode == InterruptRoutingMode.SpecifiedTarget ? TargetAffinity.AllLevels == cpu.Affinity.AllLevels : cpu == gic.SelectOneOfNTargetCPU(this, requirePendingPriority: false));
             }
 
             public byte TargetCPUs { get; set; }
